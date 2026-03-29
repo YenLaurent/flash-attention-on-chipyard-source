@@ -19,7 +19,7 @@
 #include "include/gemmini_testutils.h"
 #include "include/gemmini.h"
 #include "include/gemmini_params.h"
-#include "bareMetalC/flash_attn_on_riscv_npu/flash_attn_on_riscv_npu.h"
+#include "bareMetalC/flash_attn_on_riscv_npu/flash_attention.h"
 
 // Cycle Counter
 static size_t t_gemm1;      // QK^T
@@ -27,6 +27,7 @@ static size_t t_softmax;    // QK Scale & Dequantize & Masking & Softmax
 static size_t t_gemm2;      // P * V
 static size_t t_accum;      // Dequantize & Output Accumulate
 static size_t t_norm;       // Normalization
+static size_t t_single_head;// 单头总时间（包含上述所有步骤）
 static size_t t_total;      // Total time
 
 /** 
@@ -76,7 +77,7 @@ static inline float schraudolph_expp_fp32_scalar(float x) {
 /**
  * @brief 严格按照Int Flash Attention伪代码第10-12行流程实现Online Safe Softmax
  * 
- * max与exp的计算均在FP32精度下进行，exp结果得出后，当场将其乘上INT8缩放因子（127），并量化为INT8输出
+ * max与exp的计算均在**FP32**精度下进行，exp结果得出后，当场将其乘上INT8缩放因子（127），并量化为INT8输出
  * 
  * 因此，得到的rowsum `l`严格意义上来说为`l*127`（便于Flash Attention后续进行反量化）
  * 
@@ -388,7 +389,7 @@ void flash_attention_forward_inner(
     //* Step 1: 在Gemmini上计算 S = MatMul(Q, K^T)
     static acc_t S_int32[BR][BC] __attribute__((aligned(64)));
 
-    size_t t0 = read_cycles();
+    // size_t t0 = read_cycles();
     tiled_matmul_auto(/*dim_I=*/            BR,                     // 外部维度，结果的行
                       /*dim_J=*/            BC,                     // 外部维度，结果的列
                       /*dim_K=*/            HEAD_DIM,               // 中间维度，即(I, K) * (K, J) = (I, J)
@@ -414,14 +415,14 @@ void flash_attention_forward_inner(
                       /*weightA=*/          0,                      // 稀疏性相关参数
                       /*tiled_matmul_type=*/WS                      // 使用Weight Stationary (Recommended)
                       );
-    size_t t1 = read_cycles();
-    t_gemm1 += t1 - t0;
+    // size_t t1 = read_cycles();
+    // t_gemm1 += t1 - t0;
 
     //* Step 2: 在Saturn RVV上计算Online Safe Softmax
     static elem_t P_unnorm_int8[BR][BC] __attribute__((aligned(64)));
     static float S_fp32_row[BC];
 
-    t0 = read_cycles();
+    // t0 = read_cycles();
     for (size_t r=0; r<BR; r++) {
         // token level缩放
         rvv_qk_dequantize_int32_fp32(S_int32[r], S_fp32_row, BC, s_q[r], s_k);
@@ -437,13 +438,13 @@ void flash_attention_forward_inner(
         // Softmax
         rvv_softmax_fp32(S_fp32_row, m_old[r], l_old[r], P_unnorm_int8[r], &l[r], &max[r], BC, is_causal, r_glob + r, c_glob);
     }
-    t1 = read_cycles();
-    t_softmax += t1 - t0;
+    // t1 = read_cycles();
+    // t_softmax += t1 - t0;
 
     //* Step 3: 在Gemmini上计算 MatMul(P, V)
     static acc_t O_int32[BR][HEAD_DIM] __attribute__((aligned(64)));
     
-    t0 = read_cycles();
+    // t0 = read_cycles();
     tiled_matmul_auto(/*dim_I=*/            BR,                 // 外部维度，结果的行
                       /*dim_J=*/            HEAD_DIM,           // 外部维度，结果的列
                       /*dim_K=*/            BC,                 // 中间维度，即(I, K) * (K, J) = (I, J)
@@ -469,11 +470,11 @@ void flash_attention_forward_inner(
                       /*weightA=*/          0,                  // 稀疏性相关参数
                       /*tiled_matmul_type=*/WS                  // 使用Weight Stationary (Recommended)
                       );
-    t1 = read_cycles();
-    t_gemm2 += t1 - t0;
+    // t1 = read_cycles();
+    // t_gemm2 += t1 - t0;
 
     //* Step 4: 将输出反量化并手动进行累加
-    t0 = read_cycles();
+    // t0 = read_cycles();
     for (size_t r=0; r<BR; r++) {
         if (r_glob + r >= seq_len) {
             // memset(output+r*HEAD_DIM, 0, HEAD_DIM * sizeof(float)); 
@@ -481,8 +482,8 @@ void flash_attention_forward_inner(
         }
         rvv_accum_dequantize_int32_fp32(O_int32[r], o_old+r*HEAD_DIM, m_old[r], max[r], output+r*HEAD_DIM, HEAD_DIM);
     }
-    t1 = read_cycles();
-    t_accum += t1 - t0;
+    // t1 = read_cycles();
+    // t_accum += t1 - t0;
 }
 
 /**
@@ -625,7 +626,7 @@ int flash_attention_forward_single_head(
         }
 
         //* Step 3: Normalization
-        size_t t0 = read_cycles();
+        // size_t t0 = read_cycles();
         for (int r=0; r<r_len; r++) {
             size_t vl;
             float l_inv = (l_curr[r] > 0.0f) ? (1.0f / l_curr[r]) : 0.0f;
@@ -640,8 +641,8 @@ int flash_attention_forward_single_head(
                 __riscv_vse32_v_f32m8(o_out, v_data, vl);
             }
         }
-        size_t t1 = read_cycles();
-        t_norm += t1 - t0;
+        // size_t t1 = read_cycles();
+        // t_norm += t1 - t0;
     }
 
     return 0;
@@ -697,7 +698,8 @@ int flash_attention_forward(
             const float * s_k_single_head = s_k + head_idx * scaler_head_stride;
             const float s_v_single_head = s_v[head_idx];
             float * O_single_head = attention_output + head_idx * qkv_head_stride;
-
+            
+            size_t t0 = read_cycles();
             flash_attention_forward_single_head(
                 /*Q=*/              Q_single_head,
                 /*K=*/              K_single_head,
@@ -709,6 +711,8 @@ int flash_attention_forward(
                 /*seq_len=*/        SEQ_LEN,
                 /*is_causal=*/      true
             );
+            size_t t1 = read_cycles();
+            t_single_head += t1 - t0;
         }
     }
 
@@ -720,7 +724,8 @@ int flash_attention_forward(
  * 
  * 保存耗时、输出结果以供验证
  */
-void testing_flash_single() {
+void testing_flash_single(const elem_t *query_gen, const elem_t *key_gen, const elem_t *value_gen,
+                          const float *s_q_gen, const float *s_k_gen, const float s_v_gen) {
     static float O[SEQ_LEN][HEAD_DIM];
     
     printf("Testing flash_attention_forward_single_head function...\n");
@@ -728,12 +733,12 @@ void testing_flash_single() {
 
     size_t t_glob_start = read_cycles();
     int result = flash_attention_forward_single_head(
-        /*Q=*/              Q_int8_gen,
-        /*K=*/              K_int8_gen,
-        /*V=*/              V_int8_gen,
-        /*s_q=*/            S_q_gen,
-        /*s_k=*/            S_k_gen,
-        /*s_v=*/            S_v_gen,
+        /*Q=*/              query_gen,
+        /*K=*/              key_gen,
+        /*V=*/              value_gen,
+        /*s_q=*/            s_q_gen,
+        /*s_k=*/            s_k_gen,
+        /*s_v=*/            s_v_gen,
         /*O=*/              (float *)O,
         /*seq_len=*/        SEQ_LEN,
         /*is_causal=*/      true
@@ -745,18 +750,18 @@ void testing_flash_single() {
     printf("Flash Attention Single Head Test %s\n", result == 0 ? "PASSED" : "FAILED");
     printf("Performance Breakdown (SeqLen=%d, HeadDim=%d, BR=%d, BC=%d):\n", SEQ_LEN, HEAD_DIM, BR, BC);
     printf("    Total Cycles: %llu\n", t_total);
-    printf("    GEMM1 QK^T Cycles: %llu\n", t_gemm1);
-    printf("    Online Safe Softmax Cycles (including mask, dequant): %llu\n", t_softmax);
-    printf("    GEMM2 PV Cycles: %llu\n", t_gemm2);
-    printf("    Output Accum & Dequant Cycles: %llu\n", t_accum);
-    printf("    Normalization Cycles: %llu\n", t_norm);
-    printf("    Initialization & Other Overheads: %llu\n", t_total - t_gemm1 - t_softmax - t_gemm2 - t_accum - t_norm);
-    // printf("The outputs of shape (%d, %d) are:\n", SEQ_LEN, HEAD_DIM);
-    // for (int i=0; i<SEQ_LEN*HEAD_DIM; i++) {
-    //     print_float32_4dp(((float *)O)[i]);
-    //     printf(" ");
-    // }
-    // printf("\n");
+    // printf("    GEMM1 QK^T Cycles: %llu\n", t_gemm1);
+    // printf("    Online Safe Softmax Cycles (including mask, dequant): %llu\n", t_softmax);
+    // printf("    GEMM2 PV Cycles: %llu\n", t_gemm2);
+    // printf("    Output Accum & Dequant Cycles: %llu\n", t_accum);
+    // printf("    Normalization Cycles: %llu\n", t_norm);
+    // printf("    Initialization & Other Overheads: %llu\n", t_total - t_gemm1 - t_softmax - t_gemm2 - t_accum - t_norm);
+    printf("The outputs of shape (%d, %d) are:\n", SEQ_LEN, HEAD_DIM);
+    for (int i=0; i<SEQ_LEN*HEAD_DIM; i++) {
+        print_float32_6dp(((float *)O)[i]);
+        printf(" ");
+    }
+    printf("\n");
 }
 
 /**
@@ -770,7 +775,8 @@ void testing_flash_forward(const elem_t *query_gen, const elem_t *key_gen, const
 
     printf("Testing flash_attention_forward function...\n");
     printf("Parameters: BATCH_SIZE=%d, NUM_HEADS=%d, SEQ_LEN=%d, HEAD_DIM=%d, BR=%d, BC=%d\n", BATCH_SIZE, NUM_HEADS, SEQ_LEN, HEAD_DIM, BR, BC);
-
+    
+    size_t t_glob_start = read_cycles();
     int result = flash_attention_forward(
         /*query=*/              query_gen,
         /*key=*/                key_gen,
@@ -785,11 +791,14 @@ void testing_flash_forward(const elem_t *query_gen, const elem_t *key_gen, const
         /*head_dim=*/           HEAD_DIM,
         /*is_causal=*/          true
     );
+    size_t t_glob_end = read_cycles();
+    t_total = t_glob_end - t_glob_start;
 
-    printf("Flash Attention Forward Test %s\n", result == 0 ? "PASSED" : "FAILED");
-    printf("The outputs of shape (%d, %d) are:\n", SEQ_LEN, HEAD_DIM);
+    printf("Flash Attention Forward Test %s in %llu cycles\n", result == 0 ? "PASSED" : "FAILED", t_total);
+    printf("Single head function cycles: %llu\n", t_single_head);
+    printf("The outputs of shape (%d, %d, %d, %d) are:\n", BATCH_SIZE, NUM_HEADS, SEQ_LEN, HEAD_DIM);
     for (int i=0; i<SEQ_LEN*HEAD_DIM*BATCH_SIZE*NUM_HEADS; i++) {
-        print_float32_4dp(((float *)attention_output)[i]);
+        print_float32_6dp(((float *)attention_output)[i]);
         printf(" ");
     }
     printf("\n");
@@ -798,7 +807,12 @@ void testing_flash_forward(const elem_t *query_gen, const elem_t *key_gen, const
 int main() {
     vectors_setup();
 
-    testing_flash_single();
+    testing_flash_single(Q_int8_gen,
+                          K_int8_gen,
+                          V_int8_gen,
+                          S_q_gen,
+                          S_k_gen,
+                          S_v_gen);
 
     return 0;
 }

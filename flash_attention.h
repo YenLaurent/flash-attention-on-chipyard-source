@@ -1,8 +1,9 @@
-#ifndef FLASH_ATTN_ON_RISCV_NPU_H
-#define FLASH_ATTN_ON_RISCV_NPU_H
+#ifndef FLASH_ATTENTION_H
+#define FLASH_ATTENTION_H
 
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
 #include <bareMetalC/flash_attn_on_riscv_npu/random_data.h>
 
 // 后备默认值：仅在Python生成代码未定义时生效
@@ -27,11 +28,15 @@
 #endif
 
 #ifndef BC
-#define BC 128
+#define BC 256
 #endif
 
 #ifndef QK_SCALE
 #define QK_SCALE (1.0f/sqrtf((float)HEAD_DIM))
+#endif
+
+#ifndef SOFTMAX_ACC
+#define SOFTMAX_ACC "float32"   // "float32" or "float16"
 #endif
 
 //* ----------------------------
@@ -185,62 +190,29 @@ static void quantize_fp32_to_int8(float *input, elem_t *output, int len, float s
     }
 }
 
-//* -------------------------------------
-//* 实现32位浮点数的打印：两位小数，无换行
-//* 支持大数值（科学计数法）和常规打印
-//* -------------------------------------
-static inline void print_float32_4dp(float x) {
-    // 处理特殊值
-    if (x != x) {           // NaN
+// 6位浮点数打印函数
+static inline void print_float32_6dp(float x) {
+    if (x != x) {
         printf("NaN");
-        return;
+        return; 
     }
     
-    // 处理负数
-    int neg = 0;
-    if (x < 0) {
-        neg = 1;
-        x = -x;
+    int neg = (x < 0.0f);
+    double abs_x = neg ? (double)-x : (double)x;
+
+    double scaled = abs_x * 1000000.0;
+    uint64_t int_scaled = (uint64_t)scaled;
+    double frac = scaled - (double)int_scaled;
+
+    // Round to nearest, ties to even
+    if (frac > 0.5 || (frac == 0.5 && (int_scaled % 2 != 0))) {
+        int_scaled++;
     }
-    
-    // 处理无穷大
-    if (x > 3.4e38f) {
-        printf("%sInf", neg ? "-" : "");
-        return;
-    }
-    
-    // 处理零
-    if (x == 0.0f) {
-        printf("0.00");
-        return;
-    }
-    
-    // 大数值使用科学计数法 (>= 1e7)
-    if (x >= 1e7f) {
-        int exp = 0;
-        while (x >= 10.0f) { x /= 10.0f; exp++; }
-        int int_part = (int)x;
-        int frac_part = (int)((x - int_part) * 100.0f + 0.5f);
-        if (frac_part >= 100) { int_part++; frac_part = 0; }
-        printf("%s%d.%02de%d", neg ? "-" : "", int_part, frac_part, exp);
-        return;
-    }
-    
-    // 小数值使用科学计数法 (< 1e-4 且 > 0)
-    if (x < 1e-4f) {
-        int exp = 0;
-        while (x < 1.0f) { x *= 10.0f; exp--; }
-        int int_part = (int)x;
-        int frac_part = (int)((x - int_part) * 100.0f + 0.5f);
-        if (frac_part >= 100) { int_part++; frac_part = 0; }
-        printf("%s%d.%02de%d", neg ? "-" : "", int_part, frac_part, exp);
-        return;
-    }
-    
-    // 常规范围 [1e-4, 1e7)：安全转换
-    unsigned long long scaled = (unsigned long long)(x * 10000.0f + 0.5f);
-    unsigned long long int_part = scaled / 10000;
-    unsigned long long frac_part = scaled % 10000;
-    printf("%s%llu.%04llu", neg ? "-" : "", int_part, frac_part);
+
+    uint64_t int_part = int_scaled / 1000000ULL;
+    uint64_t frac_part = int_scaled % 1000000ULL;
+
+    printf("%s%llu.%06llu", neg ? "-" : "", int_part, frac_part);
 }
+
 #endif
