@@ -6,7 +6,10 @@
 #include <math.h>
 #include <bareMetalC/flash_attn_on_riscv_npu/random_data.h>
 
-// 后备默认值：仅在Python生成代码未定义时生效
+#ifndef __STDC_WANT_IEC_60559_TYPES_EXT__
+#define __STDC_WANT_IEC_60559_TYPES_EXT__ 1
+#endif
+
 #ifndef BATCH_SIZE
 #define BATCH_SIZE 1
 #endif
@@ -35,41 +38,37 @@
 #define QK_SCALE (1.0f/sqrtf((float)HEAD_DIM))
 #endif
 
-#ifndef SOFTMAX_ACC
-#define SOFTMAX_ACC "float32"   // "float32" or "float16"
+#ifndef USE_FP16
+#define USE_FP16 false
 #endif
 
-//* ----------------------------
-//* 裸机初始化函数
-//* ----------------------------
+#ifndef FLT16_MAX
+    #ifdef __FLT16_MAX__
+        #define FLT16_MAX __FLT16_MAX__
+    #else
+        #define FLT16_MAX 3.40282346638528859811704183484516925e+38F
+    #endif
+#endif
+
+// Baremetal initialization function
 #ifdef BAREMETAL
-// 1. 标准化 errno (Keep it simple)
-int errno;
-int *__errno(void) { return &errno; }
+    int errno;
+    int *__errno(void) { return &errno; }
 
-// 2. 硬件初始化函数
-// 使用 static inline 放在头文件里，防止多重定义错误
-// 加上强制属性，确保初始化过程不用向量指令
-//! 必须在每一个主函数内手动引用！
-static inline void __attribute__((optimize("O0"), always_inline)) vectors_setup() {
-    unsigned long mstatus;
-    asm volatile("csrr %0, mstatus" : "=r"(mstatus));
-    mstatus |= (1UL << 13); // FS = Initial
-    mstatus |= (1UL << 9);  // VS = Initial
-    asm volatile("csrw mstatus, %0" : : "r"(mstatus));
-}
-
+    // 确保初始化过程不用向量指令
+    // 必须在每一个主函数内手动引用
+    static inline void __attribute__((optimize("O0"), always_inline)) vectors_setup() {
+        unsigned long mstatus;
+        asm volatile("csrr %0, mstatus" : "=r"(mstatus));
+        mstatus |= (1UL << 13); // FS = Initial
+        mstatus |= (1UL << 9);  // VS = Initial
+        asm volatile("csrw mstatus, %0" : : "r"(mstatus));
+    }
 #else
+    static inline void vectors_setup() {}
+#endif
 
-// 如果不是 Baremetal (比如 Linux)，这个函数为空
-static inline void vectors_setup() {}
-
-#endif // BAREMETAL
-
-//* ----------------------------
-//* 正态分布随机矩阵生成函数（fp32）
-//* ----------------------------
-// 轻量 xorshift32：适合 baremetal；统计性能时建议固定 seed 以可复现
+// 正态分布随机矩阵生成函数（fp32）
 static inline uint32_t xorshift32(uint32_t *state) {
     uint32_t x = *state;
     x ^= x << 13;
@@ -79,7 +78,7 @@ static inline uint32_t xorshift32(uint32_t *state) {
     return x;
 }
 
-// 生成 [0, 1) 的 float（24-bit mantissa 精度足够做采样）
+// 生成[0, 1)的float
 static inline float rand_uniform01(uint32_t *state) {
     // 取高 24 bit 映射到 [0,1)
     uint32_t r = xorshift32(state);

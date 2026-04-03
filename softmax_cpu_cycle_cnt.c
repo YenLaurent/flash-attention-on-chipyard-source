@@ -16,7 +16,7 @@
 #include "include/gemmini_testutils.h"
 #include "include/gemmini.h"
 #include "include/gemmini_params.h"
-#include "bareMetalC/flash_attn_on_riscv_npu/flash_attn_on_riscv_npu.h"
+#include "bareMetalC/flash_attn_on_riscv_npu/flash_attention.h"
 
 int main() {
     vectors_setup();
@@ -36,15 +36,15 @@ int main() {
     // }
 
     printf("    Initialized S matrix of shape %dx%d with N(0, 1) distribution.\n    The first 5 elements of S are: ", BR, BC);
-    print_float32_4dp(S[0][0]);
+    print_float32_6dp(S[0][0]);
     printf(", ");
-    print_float32_4dp(S[0][1]);
+    print_float32_6dp(S[0][1]);
     printf(", ");
-    print_float32_4dp(S[0][2]);
+    print_float32_6dp(S[0][2]);
     printf(", ");
-    print_float32_4dp(S[0][3]);
+    print_float32_6dp(S[0][3]);
     printf(", ");
-    print_float32_4dp(S[0][4]);
+    print_float32_6dp(S[0][4]);
     printf("\n");
     
     //! 2. 计算 m = max(m_old, rowmax(S))
@@ -62,7 +62,7 @@ int main() {
 
     printf("Step 1: Row Max Calculation Finished, Cycles: %d cycles\n", t1 - t0);
     printf("    The max value of the first row is: ");
-    print_float32_4dp(m[0]);
+    print_float32_6dp(m[0]);
     printf("\n");
 
     //! 3. 计算 P = exp(S - m)
@@ -78,15 +78,15 @@ int main() {
 
     printf("Step 2: Exponentiation Calculation Finished, Cycles: %d cycles\n", t1 - t0);
     printf("    The first 5 elements of P (unnormalized) are: ");
-    print_float32_4dp(P_unnorm[0][0]);
+    print_float32_6dp(P_unnorm[0][0]);
     printf(", ");
-    print_float32_4dp(P_unnorm[0][1]);
+    print_float32_6dp(P_unnorm[0][1]);
     printf(", ");
-    print_float32_4dp(P_unnorm[0][2]);
+    print_float32_6dp(P_unnorm[0][2]);
     printf(", ");
-    print_float32_4dp(P_unnorm[0][3]);
+    print_float32_6dp(P_unnorm[0][3]);
     printf(", ");
-    print_float32_4dp(P_unnorm[0][4]);
+    print_float32_6dp(P_unnorm[0][4]);
     printf("\n");
 
     //! 4. 计算 l = exp(m_old - m) * l_old + rowsum(P)
@@ -105,7 +105,7 @@ int main() {
 
     printf("Step 3: Row Sum Calculation Finished, Cycles: %d cycles\n", t1 - t0);
     printf("    The row sum value of the first row is: ");
-    print_float32_4dp(l[0]);
+    print_float32_6dp(l[0]);
     printf("\n");
 
     //! 5. 计算 Softmax(S) = P / l
@@ -122,15 +122,15 @@ int main() {
 
     printf("Step 4: Normalization Calculation Finished, Cycles: %d cycles\n", t1 - t0);
     printf("    The first 5 elements of Softmax(S) are: ");
-    print_float32_4dp(P[0][0]);
+    print_float32_6dp(P[0][0]);
     printf(", ");
-    print_float32_4dp(P[0][1]);
+    print_float32_6dp(P[0][1]);
     printf(", ");
-    print_float32_4dp(P[0][2]);
+    print_float32_6dp(P[0][2]);
     printf(", ");
-    print_float32_4dp(P[0][3]);
+    print_float32_6dp(P[0][3]);
     printf(", ");
-    print_float32_4dp(P[0][4]);
+    print_float32_6dp(P[0][4]);
     printf("\n");
 
     printf("Softmax CPU Cycle Count Measurement Finished.\n");

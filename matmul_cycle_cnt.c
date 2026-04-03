@@ -14,7 +14,7 @@
 #include "include/gemmini_testutils.h"
 #include "include/gemmini.h"
 #include "include/gemmini_params.h"
-#include "bareMetalC/flash_attn_on_riscv_npu/flash_attn_on_riscv_npu.h"
+#include "bareMetalC/flash_attn_on_riscv_npu/flash_attention.h"
 
 void quantize_int32_to_int8(int32_t *input, int8_t *output, int len, float scale) {
     for (int i=0; i<len; i++) {
@@ -49,15 +49,15 @@ int main() {
 
     printf("    Initialized Q, K, V matrices of shape (%d, %d), (%d, %d), (%d, %d) with N(0, 1) distribution.\n", BR, HEAD_DIM, BC, HEAD_DIM, BC, HEAD_DIM);
     printf("    The first 5 elements of Q are: ");
-    print_float32_4dp(Q[0][0]);
+    print_float32_6dp(Q[0][0]);
     printf(", ");
-    print_float32_4dp(Q[0][1]);
+    print_float32_6dp(Q[0][1]);
     printf(", ");
-    print_float32_4dp(Q[0][2]);
+    print_float32_6dp(Q[0][2]);
     printf(", ");
-    print_float32_4dp(Q[0][3]);
+    print_float32_6dp(Q[0][3]);
     printf(", ");
-    print_float32_4dp(Q[0][4]);
+    print_float32_6dp(Q[0][4]);
     printf("\n");
 
     //! 2. 将Q, K, V矩阵量化为INT8
