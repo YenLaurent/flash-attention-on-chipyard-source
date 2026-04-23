@@ -4,9 +4,6 @@
 // - Softmax实现采用Online Safe Softmax算法
 // - 矩阵乘法部分采用Gemmini NPU加速，调用其顶层封装函数tiled_matmul_auto实现
 // - 量化部分采用Int Flash Attention论文中的量化方案
-// TODO: （如果有必要）使用sp_tiled_matmul中层封装函数实现Gemmini NPU的矩阵乘法部分，手动管理Scratchpad，实现Q_i的驻留优化
-// TODO: Baseline实现后，探索如何优化调度
-// （目前Softmax耗时比GEMM耗时高出一个数量级，可能的优化方向为：改变数据类型（FP16算Softmax）、优化系统级流水线、加入硬件Softmax单元）
 //////////////////////////////////////////////////////
 
 #include <stdio.h>
@@ -144,12 +141,12 @@ static inline _Float16 schraudolph_expp_fp16_scalar(_Float16 x) {
  * @param m: float32, shape: (Br, )，当前分块及此前分块的行最大值标量
  */
 void rvv_softmax_fp32(
-    const float *S,
+    const float * S,
     const float m_old,
     float l_old,
-    elem_t *P_unnorm,
-    float *l,
-    float *m,
+    elem_t * P_unnorm,
+    float * l,
+    float * m,
     size_t n,
     bool is_causal,
     const int global_row,
@@ -290,8 +287,11 @@ void rvv_softmax_fp32(
  * 同时，为了尽可能减少变量所用寄存器数目，对大部分中间变量进行了复用，以支持更高的LMUL
  * 
  * @note 该函数与FP32版本的算法流程一致，中间变量m, l仍采用FP32精度存储，以保证数值稳定性；仅在计算max和exp的部分使用FP16精度进行计算
+ * @note 2026/4/3更新：融合了对S矩阵的缩放与量化逻辑，现在只需要直接输入int32的S矩阵指针和对应的缩放因子，即可在Softmax内部完成S的FP16化与缩放，无需外部预处理
  * 
- * @param S: float16, shape: (Br, Bc)，指向输入矩阵的指针
+ * @param S: int32, shape: (Br, Bc)，指向输入矩阵的指针
+ * @param s_q: float32, scalar, 当前行的token level缩放因子
+ * @param s_k: float32, shape: (Bc, )，当前行的列级缩放因子指针
  * @param m_old: float32, shape: (Br, )，上一分块得到的行最大值标量
  * @param l_old: float32, shape: (Br, )，此前分块得到的行和标量
  * @param n: 矩阵行长度，即Bc
@@ -303,12 +303,14 @@ void rvv_softmax_fp32(
  * @param m: float32, shape: (Br, )，当前分块及此前分块的行最大值标量
  */
 void rvv_softmax_fp16(
-    const _Float16 *S,
+    const int32_t * S,
+    const float s_q,
+    const float * s_k,
     const float m_old,
     float l_old,
-    elem_t *P_unnorm,
-    float *l,
-    float *m,
+    elem_t * P_unnorm,
+    float * l,
+    float * m,
     size_t n,
     bool is_causal,
     const int global_row,
@@ -317,8 +319,9 @@ void rvv_softmax_fp16(
     size_t vl;
 
     //* --------------------LOOP 1: 计算行最大值 ---------------------
-    vfloat16m8_t max_vector = __riscv_vfmv_v_f_f16m8(-FLT16_MAX, __riscv_vsetvlmax_e16m8());                  // 初始化所有元素
-    vfloat16m1_t max_scalar_f16 = __riscv_vfmv_v_f_f16m1(-FLT16_MAX, __riscv_vsetvl_e16m1(1));           // 只初始化第一个元素
+    vfloat16m4_t max_vector = __riscv_vfmv_v_f_f16m4(-FLT16_MAX, __riscv_vsetvlmax_e16m4());                    // 初始化所有元素
+    vfloat16m1_t max_scalar_f16 = __riscv_vfmv_v_f_f16m1(-FLT16_MAX, __riscv_vsetvl_e16m1(1));                  // 只初始化第一个元素
+    static _Float16 S_fp16_row[BC];
 
     for (size_t offset=0, num=n; num>0; num-=vl, offset+=vl) {
         int curr_col_start = global_col + offset;
@@ -328,21 +331,31 @@ void rvv_softmax_fp16(
         if (is_causal) {
             size_t valid_count = (size_t)(global_row - curr_col_start + 1);
             if (valid_count < num)
-                vl = __riscv_vsetvl_e16m8(valid_count);
+                vl = __riscv_vsetvl_e32m8(valid_count);
             else
-                vl = __riscv_vsetvl_e16m8(num);
+                vl = __riscv_vsetvl_e32m8(num);
         } 
         else
-            vl = __riscv_vsetvl_e16m8(num);
+            vl = __riscv_vsetvl_e32m8(num);
 
         //* 2. 加载数据
-        vfloat16m8_t v_data = __riscv_vle16_v_f16m8(S+offset, vl);
+        vint32m8_t v_data_int32 = __riscv_vle32_v_i32m8(S+offset, vl);
+        vfloat32m8_t v_data_fp32 = __riscv_vfcvt_f_x_v_f32m8(v_data_int32, vl);
 
-        //* 3. 计算最大值（不归约）
-        max_vector = __riscv_vfmax_vv_f16m8(max_vector, v_data, vl);
+        //* 3. 量化与缩放
+        v_data_fp32 = __riscv_vfmul_vf_f32m8(v_data_fp32, QK_SCALE, vl);
+        v_data_fp32 = __riscv_vfmul_vf_f32m8(v_data_fp32, s_q, vl);
+        vfloat32m8_t v_s_k = __riscv_vle32_v_f32m8(s_k+offset, vl);
+        v_data_fp32 = __riscv_vfmul_vv_f32m8(v_data_fp32, v_s_k, vl);
+
+        vfloat16m4_t v_data_fp16 = __riscv_vfncvt_f_f_w_f16m4(v_data_fp32, vl);
+        __riscv_vse16_v_f16m4(S_fp16_row+offset, v_data_fp16, vl);
+
+        //* 4. 计算最大值（不归约）
+        max_vector = __riscv_vfmax_vv_f16m4(max_vector, v_data_fp16, vl);
     }
     //* 4. 归约最大值
-    max_scalar_f16 = __riscv_vfredmax_vs_f16m8_f16m1(max_vector, max_scalar_f16, __riscv_vsetvlmax_e16m8());
+    max_scalar_f16 = __riscv_vfredmax_vs_f16m4_f16m1(max_vector, max_scalar_f16, __riscv_vsetvlmax_e16m4());
     float local_max = (float)__riscv_vfmv_f_s_f16m1_f16(max_scalar_f16);
     *m = (m_old > local_max) ? m_old : local_max;
 
@@ -354,8 +367,8 @@ void rvv_softmax_fp16(
     static const _Float16 gamma_2 = (_Float16)2.171875;
 
     l_old = l_old * (float)schraudolph_expp_fp16_scalar((_Float16)(m_old - *m));
-    vfloat32m8_t sum_vector = __riscv_vfmv_v_f_f32m8(0.0f, __riscv_vsetvlmax_e32m8());      // 初始化全部元素
-    vfloat32m1_t sum_scalar = __riscv_vfmv_v_f_f32m1(l_old, __riscv_vsetvl_e32m1(1));                // 只初始化第一个元素即可
+    vfloat32m8_t sum_vector = __riscv_vfmv_v_f_f32m8(0.0f, __riscv_vsetvlmax_e32m8());                  // 初始化全部元素
+    vfloat32m1_t sum_scalar = __riscv_vfmv_v_f_f32m1(l_old, __riscv_vsetvl_e32m1(1));                   // 只初始化第一个元素即可
 
     for (size_t offset=0, num=n; num>0; num-=vl, offset+=vl) {
         // 为了尽可能减少寄存器使用数量，增大LMUL，以下代码重复利用了大部分变量
@@ -369,7 +382,7 @@ void rvv_softmax_fp16(
             break;
         }
 
-        vfloat16m4_t v1 = __riscv_vle16_v_f16m4(S+offset, vl);
+        vfloat16m4_t v1 = __riscv_vle16_v_f16m4(S_fp16_row+offset, vl);
 
         if (is_causal && ((size_t)curr_col_start + vl - 1 > global_row)) {
             vuint16m4_t v_idx = __riscv_vid_v_u16m4(vl);
@@ -437,48 +450,6 @@ void rvv_softmax_fp16(
     // vfloat32m8_t sum_vector_f32 = __riscv_vfwcvt_f_f_v_f32m8(sum_vector, __riscv_vsetvlmax_e32m8());
     sum_scalar = __riscv_vfredusum_vs_f32m8_f32m1(sum_vector, sum_scalar, __riscv_vsetvlmax_e32m8());
     *l = __riscv_vfmv_f_s_f32m1_f32(sum_scalar);
-}
-
-/** 
- * RVV实现的Tensor Level量化函数（fp32 -> int8）
- * 
- * @param input: 指向输入量化后int32数组的指针
- * @param n: 元素数量
- * @param scale: 反量化缩放因子，标量，均为乘法缩放
- * @param output: 指向输出浮点数组的指针
- */
-void rvv_quantize_fp32_int8(const float *input, int8_t *output, size_t n, const float scale) {
-    size_t vl;
-
-    for (; n>0; n-=vl, input+=vl, output+=vl) {
-        vl = __riscv_vsetvl_e32m8(n);
-        vfloat32m8_t v_data = __riscv_vle32_v_f32m8(input, vl);
-        if (scale != 1.0f)  v_data = __riscv_vfmul_vf_f32m8(v_data, scale, vl);
-        vint32m8_t v_data_int32 = __riscv_vfcvt_x_f_v_i32m8(v_data, vl);
-        vint16m4_t v_data_int16 = __riscv_vnclip_wx_i16m4(v_data_int32, 0, __RISCV_VXRM_RNE, vl);
-        vint8m2_t v_data_int8 = __riscv_vnclip_wx_i8m2(v_data_int16, 0, __RISCV_VXRM_RNE, vl);
-        __riscv_vse8_v_i8m2(output, v_data_int8, vl);
-    }
-}
-
-/** 
- * RVV实现的Tensor Level反量化函数（int32 -> float32）
- * 
- * @param input: 指向输入量化后int32数组的指针
- * @param n: 元素数量
- * @param scale: 反量化缩放因子，标量，均为乘法缩放
- * @param output: 指向输出浮点数组的指针
- */
-void rvv_dequantize_int32_fp32(const int32_t *input, float *output, size_t n, const float scale) {
-    size_t vl;
-
-    for (; n>0; n-=vl, input+=vl, output+=vl) {
-        vl = __riscv_vsetvl_e32m8(n);
-        vint32m8_t v_data_int32 = __riscv_vle32_v_i32m8(input, vl);
-        vfloat32m8_t v_data_fp32 = __riscv_vfcvt_f_x_v_f32m8(v_data_int32, vl);
-        if (scale != 1.0f)  v_data_fp32 = __riscv_vfmul_vf_f32m8(v_data_fp32, scale, vl);
-        __riscv_vse32_v_f32m8(output, v_data_fp32, vl);
-    }
 }
 
 /**
@@ -661,13 +632,9 @@ void flash_attention_forward_inner(
     static elem_t P_unnorm_int8[BR][BC] __attribute__((aligned(64)));
 
     if (use_fp16) {
-        static _Float16 S_fp16_row[BC];
 
         t0 = read_cycles();
         for (size_t r=0; r<BR; r++) {
-            // token level缩放
-            rvv_qk_dequantize_int32_fp16(S_int32[r], S_fp16_row, BC, s_q[r], s_k);
-
             // Padding mask (row level)
             if (r_glob + r >= seq_len) {
                 memset(P_unnorm_int8[r], 0, BC * sizeof(elem_t));
@@ -677,7 +644,7 @@ void flash_attention_forward_inner(
             }
 
             // Softmax
-            rvv_softmax_fp16(S_fp16_row, m_old[r], l_old[r], P_unnorm_int8[r], &l[r], &max[r], BC, is_causal, r_glob + r, c_glob);
+            rvv_softmax_fp16(S_int32[r], s_q[r], s_k, m_old[r], l_old[r], P_unnorm_int8[r], &l[r], &max[r], BC, is_causal, r_glob + r, c_glob);
         }
         t1 = read_cycles();
         t_softmax += t1 - t0;
@@ -1029,12 +996,12 @@ void testing_flash_single(const elem_t *query_gen, const elem_t *key_gen, const 
     printf("    Output Accum & Dequant Cycles: %llu\n", t_accum);
     printf("    Normalization Cycles: %llu\n", t_norm);
     printf("    Initialization & Other Overheads: %llu\n", t_total - t_gemm1 - t_softmax - t_gemm2 - t_accum - t_norm);
-    printf("The outputs of shape (%d, %d) are:\n", SEQ_LEN, HEAD_DIM);
-    for (int i=0; i<SEQ_LEN*HEAD_DIM; i++) {
-        print_float32_6dp(((float *)O)[i]);
-        printf(" ");
-    }
-    printf("\n");
+    // printf("The outputs of shape (%d, %d) are:\n", SEQ_LEN, HEAD_DIM);
+    // for (int i=0; i<SEQ_LEN*HEAD_DIM; i++) {
+    //     print_float32_6dp(((float *)O)[i]);
+    //     printf(" ");
+    // }
+    // printf("\n");
 }
 
 /**
@@ -1082,7 +1049,7 @@ void testing_flash_forward(const elem_t *query_gen, const elem_t *key_gen, const
 int main() {
     vectors_setup();
 
-    testing_flash_single(Q_int8_gen,
+    testing_flash_single (Q_int8_gen,
                           K_int8_gen,
                           V_int8_gen,
                           S_q_gen,

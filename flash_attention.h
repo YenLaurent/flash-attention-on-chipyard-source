@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <bareMetalC/flash_attn_on_riscv_npu/random_data.h>
+#include <riscv_vector.h>
 
 #ifndef __STDC_WANT_IEC_60559_TYPES_EXT__
 #define __STDC_WANT_IEC_60559_TYPES_EXT__ 1
@@ -54,9 +55,13 @@
 #ifdef BAREMETAL
     int errno;
     int *__errno(void) { return &errno; }
-
-    // 确保初始化过程不用向量指令
-    // 必须在每一个主函数内手动引用
+    /**
+     * @brief Baremetal initialization function
+     * 
+     * 确保初始化过程不用向量指令
+     * 
+     * 必须在每一个主函数内手动引用
+     */
     static inline void __attribute__((optimize("O0"), always_inline)) vectors_setup() {
         unsigned long mstatus;
         asm volatile("csrr %0, mstatus" : "=r"(mstatus));
@@ -68,7 +73,11 @@
     static inline void vectors_setup() {}
 #endif
 
-// 正态分布随机矩阵生成函数（fp32）
+/** 
+ * @brief 正态分布随机矩阵生成函数（fp32）
+ * @param state: 随机数生成器状态
+ * @return: 随机数
+ */
 static inline uint32_t xorshift32(uint32_t *state) {
     uint32_t x = *state;
     x ^= x << 13;
@@ -78,7 +87,11 @@ static inline uint32_t xorshift32(uint32_t *state) {
     return x;
 }
 
-// 生成[0, 1)的float
+/**
+ * @brief 生成一个 [0, 1) 区间的均匀分布随机数
+ * @param state: 随机数生成器状态
+ * @return: 均匀分布随机数
+ */
 static inline float rand_uniform01(uint32_t *state) {
     // 取高 24 bit 映射到 [0,1)
     uint32_t r = xorshift32(state);
@@ -86,7 +99,13 @@ static inline float rand_uniform01(uint32_t *state) {
     return (float)r * (1.0f / 16777216.0f); // 2^24
 }
 
-// Marsaglia polar：一次生成两个标准正态 N(0,1)
+/** 
+ * @brief 生成两个独立的标准正态分布随机数（Marsaglia polar方法）
+ * 
+ * @param z0: 指向第一个随机数的指针
+ * @param z1: 指向第二个随机数的指针
+ * @param state: 随机数生成器状态
+ */
 static inline void rand_normal2(float *z0, float *z1, uint32_t *state) {
     float u, v, s;
     do {
@@ -101,7 +120,14 @@ static inline void rand_normal2(float *z0, float *z1, uint32_t *state) {
     *z1 = v * factor;
 }
 
-//* 初始化 S[BR][BC] ~ N(mu, sigma^2)
+/** 
+ * @brief 初始化 S[BR][BC] ~ N(mu, sigma^2)
+ * 
+ * @param S: 指向输出矩阵的指针
+ * @param seed: 随机种子
+ * @param mu: 正态分布均值
+ * @param sigma: 正态分布标准差
+ */
 static void init_S_normal_fp32(float S[BR][BC], uint32_t seed, float mu, float sigma) {
     uint32_t st = (seed == 0) ? 1u : seed;
 
@@ -127,7 +153,15 @@ static void init_S_normal_fp32(float S[BR][BC], uint32_t seed, float mu, float s
     }
 }
 
-//* 初始化任意形状的矩阵（FP32）
+/** 
+ * @brief 初始化任意形状的矩阵（FP32）
+ * 
+ * @param data: 指向输出矩阵的指针
+ * @param len: 矩阵元素数量
+ * @param seed: 随机种子
+ * @param mu: 正态分布均值
+ * @param sigma: 正态分布标准差
+ */
 static void init_matrix_normal_fp32(float *data, int len, uint32_t seed, float mu, float sigma) {
     uint32_t st = (seed == 0) ? 1u : seed;
 
@@ -148,9 +182,18 @@ static void init_matrix_normal_fp32(float *data, int len, uint32_t seed, float m
     }
 }
 
-//* 初始化任意形状的矩阵到INT8正态分布
-// 先生成正态分布的浮点数，然后直接类型转换到 INT8 范围 [-128, 127]
-// sigma 建议设为 40-50 左右，这样大部分值落在 [-127, 127] 范围内
+/** 
+ * @brief 初始化任意形状的矩阵到INT8正态分布
+ * 
+ * 先生成正态分布的浮点数，然后直接类型转换到 INT8 范围 [-128, 127]
+ * sigma 建议设为 40-50 左右，这样大部分值落在 [-127, 127] 范围内
+ * 
+ * @param data: 指向输出矩阵的指针
+ * @param len: 矩阵元素数量
+ * @param seed: 随机种子
+ * @param mu: 正态分布均值
+ * @param sigma: 正态分布标准差
+ */
 static void init_matrix_normal_int8(elem_t *data, int len, uint32_t seed, float mu, float sigma) {
     uint32_t st = (seed == 0) ? 1u : seed;
 
@@ -177,9 +220,14 @@ static void init_matrix_normal_int8(elem_t *data, int len, uint32_t seed, float 
     }
 }
 
-//* ----------------------------
-//* 简单的Tensor Level量化函数（fp32 -> int8）
-//* ----------------------------
+/** 
+ * @brief 简单的Tensor Level量化函数（fp32 -> int8）
+ * 
+ * @param input: 指向输入浮点数组的指针
+ * @param n: 元素数量
+ * @param scale: 量化缩放因子，标量，均为乘法缩放
+ * @param output: 指向输出量化后int8数组的指针
+ */
 static void quantize_fp32_to_int8(float *input, elem_t *output, int len, float scale) {
     for (int i=0; i<len; i++) {
         float scaled = input[i] * scale;
@@ -189,7 +237,53 @@ static void quantize_fp32_to_int8(float *input, elem_t *output, int len, float s
     }
 }
 
-// 6位浮点数打印函数
+/** 
+ * @brief RVV Tensor Level量化函数（fp32 -> int8）
+ * 
+ * @param input: 指向输入量化后int32数组的指针
+ * @param n: 元素数量
+ * @param scale: 反量化缩放因子，标量，均为乘法缩放
+ * @param output: 指向输出浮点数组的指针
+ */
+static inline void rvv_quantize_fp32_int8(const float *input, int8_t *output, size_t n, const float scale) {
+    size_t vl;
+
+    for (; n>0; n-=vl, input+=vl, output+=vl) {
+        vl = __riscv_vsetvl_e32m8(n);
+        vfloat32m8_t v_data = __riscv_vle32_v_f32m8(input, vl);
+        if (scale != 1.0f)  v_data = __riscv_vfmul_vf_f32m8(v_data, scale, vl);
+        vint32m8_t v_data_int32 = __riscv_vfcvt_x_f_v_i32m8(v_data, vl);
+        vint16m4_t v_data_int16 = __riscv_vnclip_wx_i16m4(v_data_int32, 0, __RISCV_VXRM_RNE, vl);
+        vint8m2_t v_data_int8 = __riscv_vnclip_wx_i8m2(v_data_int16, 0, __RISCV_VXRM_RNE, vl);
+        __riscv_vse8_v_i8m2(output, v_data_int8, vl);
+    }
+}
+
+/** 
+ * @brief RVV Tensor Level反量化函数（int32 -> float32）
+ * 
+ * @param input: 指向输入量化后int32数组的指针
+ * @param n: 元素数量
+ * @param scale: 反量化缩放因子，标量，均为乘法缩放
+ * @param output: 指向输出浮点数组的指针
+ */
+static inline void rvv_dequantize_int32_fp32(const int32_t *input, float *output, size_t n, const float scale) {
+    size_t vl;
+
+    for (; n>0; n-=vl, input+=vl, output+=vl) {
+        vl = __riscv_vsetvl_e32m8(n);
+        vint32m8_t v_data_int32 = __riscv_vle32_v_i32m8(input, vl);
+        vfloat32m8_t v_data_fp32 = __riscv_vfcvt_f_x_v_f32m8(v_data_int32, vl);
+        if (scale != 1.0f)  v_data_fp32 = __riscv_vfmul_vf_f32m8(v_data_fp32, scale, vl);
+        __riscv_vse32_v_f32m8(output, v_data_fp32, vl);
+    }
+}
+
+/** 
+ * @brief 6位小数浮点数打印函数
+ * 
+ * @param x: 待打印的数值
+ */
 static inline void print_float32_6dp(float x) {
     if (x != x) {
         printf("NaN");
