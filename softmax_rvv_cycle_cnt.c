@@ -24,7 +24,7 @@ void rvv_max_fp32(const float *input, float *output, const float m_old, size_t n
         // 加载数据
         vfloat32m8_t v_data = __riscv_vle32_v_f32m8(input, vl);
         // 计算当前Chunk的最大值（不规约）
-        max_vector = __riscv_vfmax_vv_f32m8(max_vector, v_data, vl);
+        max_vector = __riscv_vfmax_vv_f32m8_tu(max_vector, max_vector, v_data, vl);
     }
     // 将最大值向量规约为标量
     max_scalar = __riscv_vfredmax_vs_f32m8_f32m1(max_vector, max_scalar, __riscv_vsetvlmax_e32m8());
@@ -41,7 +41,7 @@ void rvv_sum_fp32(const float *input, float *output, const float sum_old, size_t
     for (; n>0; n-=vl, input+=vl) {
         vl = __riscv_vsetvl_e32m8(n);
         vfloat32m8_t v_data = __riscv_vle32_v_f32m8(input, vl);
-        sum_vector = __riscv_vfadd_vv_f32m8(sum_vector, v_data, vl);
+        sum_vector = __riscv_vfadd_vv_f32m8_tu(sum_vector, sum_vector, v_data, vl);
     }
     // 规约
     sum_scalar = __riscv_vfredusum_vs_f32m8_f32m1(sum_vector, sum_scalar, __riscv_vsetvlmax_e32m8());
@@ -73,9 +73,9 @@ void rvv_expp_fp32(const float *input, float *output, size_t n) {
         // 1. 生成负数掩码
         vbool8_t mask_neg = __riscv_vmflt_vf_f32m4_b8(v1, 0.0f, vl);
         // 2. 修正x_int (在mask为true时减1)
-        x_int = __riscv_vsub_vx_i32m4_m(mask_neg, x_int, 1, vl);// x_int = x_int
+        x_int = __riscv_vsub_vx_i32m4_mu(mask_neg, x_int, x_int, 1, vl);// x_int = x_int
         // 3. 修正x_frac (在mask为true时加1.0)
-        v1 = __riscv_vfadd_vf_f32m4_m(mask_neg, v1, 1.0f, vl);// v1 = x_frac
+        v1 = __riscv_vfadd_vf_f32m4_mu(mask_neg, v1, v1, 1.0f, vl);// v1 = x_frac
         // 修正多项式
         // p_high
         v2 = __riscv_vfrsub_vf_f32m4(v1, 1.0f, vl);                     // v2 = 1 - x_frac
@@ -131,9 +131,9 @@ void rvv_safe_expp_fp32(const float *input, const float max, float *output, size
         // 1. 生成负数掩码
         vbool8_t mask_neg = __riscv_vmflt_vf_f32m4_b8(v1, 0.0f, vl);
         // 2. 修正x_int (在mask为true时减1)
-        x_int = __riscv_vsub_vx_i32m4_m(mask_neg, x_int, 1, vl);// x_int = x_int
+        x_int = __riscv_vsub_vx_i32m4_mu(mask_neg, x_int, x_int, 1, vl);// x_int = x_int
         // 3. 修正x_frac (在mask为true时加1.0)
-        v1 = __riscv_vfadd_vf_f32m4_m(mask_neg, v1, 1.0f, vl);// v1 = x_frac
+        v1 = __riscv_vfadd_vf_f32m4_mu(mask_neg, v1, v1, 1.0f, vl);// v1 = x_frac
         // 修正多项式
         // p_high
         v2 = __riscv_vfrsub_vf_f32m4(v1, 1.0f, vl);                     // v2 = 1 - x_frac
@@ -246,7 +246,7 @@ void rvv_softmax_fp32(const float *S, const float m_old, float l_old, float *P_u
         //* 2. 加载数据
         vfloat32m8_t v_data = __riscv_vle32_v_f32m8(S+offset, vl);
         //* 3. 计算最大值（不归约）
-        max_vector = __riscv_vfmax_vv_f32m8(max_vector, v_data, vl);
+        max_vector = __riscv_vfmax_vv_f32m8_tu(max_vector, max_vector, v_data, vl);
     }
     //* 4. 归约最大值
     max_scalar = __riscv_vfredmax_vs_f32m8_f32m1(max_vector, max_scalar, __riscv_vsetvlmax_e32m8());
@@ -281,9 +281,9 @@ void rvv_softmax_fp32(const float *S, const float m_old, float l_old, float *P_u
         // 1. 生成负数掩码
         vbool8_t mask_neg = __riscv_vmflt_vf_f32m4_b8(v1, 0.0f, vl);
         // 2. 修正x_int (在mask为true时减1)
-        x_int = __riscv_vsub_vx_i32m4_m(mask_neg, x_int, 1, vl);// x_int = x_int
+        x_int = __riscv_vsub_vx_i32m4_mu(mask_neg, x_int, x_int, 1, vl);// x_int = x_int
         // 3. 修正x_frac (在mask为true时加1.0)
-        v1 = __riscv_vfadd_vf_f32m4_m(mask_neg, v1, 1.0f, vl);// v1 = x_frac
+        v1 = __riscv_vfadd_vf_f32m4_mu(mask_neg, v1, v1, 1.0f, vl);// v1 = x_frac
         // 修正多项式
         // p_high
         v2 = __riscv_vfrsub_vf_f32m4(v1, 1.0f, vl);                     // v2 = 1 - x_frac
@@ -310,7 +310,7 @@ void rvv_softmax_fp32(const float *S, const float m_old, float l_old, float *P_u
         // 存回输出矩阵
         __riscv_vse32_v_f32m4(P_unnorm+offset, v1, vl);
         //* 7. 累加指数和作为归一化分母
-        sum_vector = __riscv_vfadd_vv_f32m4(sum_vector, v1, vl);
+        sum_vector = __riscv_vfadd_vv_f32m4_tu(sum_vector, sum_vector, v1, vl);
     }
     //* 8. 归约指数和
     sum_scalar = __riscv_vfredusum_vs_f32m4_f32m1(sum_vector, sum_scalar, __riscv_vsetvlmax_e32m4());

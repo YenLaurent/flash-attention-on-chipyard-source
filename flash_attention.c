@@ -177,7 +177,7 @@ void rvv_softmax_fp32(
         vfloat32m8_t v_data = __riscv_vle32_v_f32m8(S+offset, vl);
 
         //* 3. 计算最大值（不归约）
-        max_vector = __riscv_vfmax_vv_f32m8(max_vector, v_data, vl);
+        max_vector = __riscv_vfmax_vv_f32m8_tu(max_vector, max_vector, v_data, vl);
     }
     //* 4. 归约最大值
     max_scalar = __riscv_vfredmax_vs_f32m8_f32m1(max_vector, max_scalar, __riscv_vsetvlmax_e32m8());
@@ -230,8 +230,8 @@ void rvv_softmax_fp32(
 
         // 如果x_frac < 0，说明RTZ并没有向下取整，此时需要x_int减1, x_frac加1.0
         vbool8_t mask_neg = __riscv_vmflt_vf_f32m4_b8(v1, 0.0f, vl);
-        x_int = __riscv_vsub_vx_i32m4_m(mask_neg, x_int, 1, vl);            // x_int = x_int
-        v1 = __riscv_vfadd_vf_f32m4_m(mask_neg, v1, 1.0f, vl);              // v1 = x_frac
+        x_int = __riscv_vsub_vx_i32m4_mu(mask_neg, x_int, x_int, 1, vl);            // x_int = x_int
+        v1 = __riscv_vfadd_vf_f32m4_mu(mask_neg, v1, v1, 1.0f, vl);              // v1 = x_frac
 
         // 修正多项式
         // p_high
@@ -261,7 +261,7 @@ void rvv_softmax_fp32(
         v1 = __riscv_vfmul_vf_f32m4(v1, 127.0f, vl);                        // P_unnorm = v1 = v1 * 127.0f
 
         //* 7. 累加指数和作为归一化分母
-        sum_vector = __riscv_vfadd_vv_f32m4(sum_vector, v1, vl);
+        sum_vector = __riscv_vfadd_vv_f32m4_tu(sum_vector, sum_vector, v1, vl);
 
         //* 8. 将P_unnrom量化为INT8
         x_int = __riscv_vfcvt_x_f_v_i32m4(v1, vl);                          // 复用x_int变量，float32->int32
@@ -352,7 +352,7 @@ void rvv_softmax_fp16(
         __riscv_vse16_v_f16m4(S_fp16_row+offset, v_data_fp16, vl);
 
         //* 4. 计算最大值（不归约）
-        max_vector = __riscv_vfmax_vv_f16m4(max_vector, v_data_fp16, vl);
+        max_vector = __riscv_vfmax_vv_f16m4_tu(max_vector, max_vector, v_data_fp16, vl);
     }
     //* 4. 归约最大值
     max_scalar_f16 = __riscv_vfredmax_vs_f16m4_f16m1(max_vector, max_scalar_f16, __riscv_vsetvlmax_e16m4());
@@ -406,8 +406,8 @@ void rvv_softmax_fp16(
 
         // 如果x_frac < 0，说明RTZ并没有向下取整，此时需要x_int减1, x_frac加1.0
         vbool4_t mask_neg = __riscv_vmflt_vf_f16m4_b4(v1, (_Float16)0.0, vl);
-        x_int = __riscv_vsub_vx_i16m4_m(mask_neg, x_int, 1, vl);            // x_int = x_int
-        v1 = __riscv_vfadd_vf_f16m4_m(mask_neg, v1, (_Float16)1.0, vl);     // v1 = x_frac
+        x_int = __riscv_vsub_vx_i16m4_mu(mask_neg, x_int, x_int, 1, vl);            // x_int = x_int
+        v1 = __riscv_vfadd_vf_f16m4_mu(mask_neg, v1, v1, (_Float16)1.0, vl);     // v1 = x_frac
 
         // 修正多项式
         // p_high
@@ -438,7 +438,7 @@ void rvv_softmax_fp16(
 
         //* 7. 累加指数和作为归一化分母
         vfloat32m8_t v1_f32 = __riscv_vfwcvt_f_f_v_f32m8(v1, vl);
-        sum_vector = __riscv_vfadd_vv_f32m8(sum_vector, v1_f32, vl);
+        sum_vector = __riscv_vfadd_vv_f32m8_tu(sum_vector, sum_vector, v1_f32, vl);
 
         //* 8. 将P_unnrom量化为INT8
         x_int = __riscv_vfcvt_x_f_v_i16m4(v1, vl);                          // 复用x_int变量，float16->int16
